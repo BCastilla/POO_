@@ -1,1 +1,582 @@
+import html
+import os
+import re
 
+import ipywidgets as widgets
+from IPython.display import display
+
+
+def pesos(valor):
+    """Da formato de pesos a un numero: 1500000 -> $1,500,000"""
+    return f"${valor:,.0f}"
+
+
+# ----------------------------------------------------------------------
+#  Excepciones propias
+# ----------------------------------------------------------------------
+class ProductoExistenteError(Exception):
+    """Ya hay un producto con ese codigo en el inventario."""
+
+
+class ProductoNoEncontradoError(Exception):
+    """No hay ningun producto con ese codigo en el inventario."""
+
+
+# ----------------------------------------------------------------------
+#  Modelo
+# ----------------------------------------------------------------------
+class Producto:
+    """Producto de la tienda: codigo, nombre, precio (en pesos) y cantidad
+    disponible en inventario."""
+
+    def __init__(self, codigo, nombre, precio, cantidad):
+        codigo, nombre = codigo.strip().upper(), " ".join(nombre.split())
+        precio, cantidad = str(precio).strip(), str(cantidad).strip()
+        if re.fullmatch(r"[A-Z0-9]{2,10}", codigo) is None:
+            raise ValueError(
+                "El código es obligatorio: de 2 a 10 letras o números, sin espacios.")
+        if nombre == "":
+            raise ValueError("El nombre del producto es obligatorio.")
+        if ArchivoInventario.SEPARADOR in nombre:
+            raise ValueError(
+                f"El nombre no puede contener el carácter «{ArchivoInventario.SEPARADOR}».")
+        if re.fullmatch(r"\d+", precio) is None or int(precio) <= 0:
+            raise ValueError("El precio debe ser un número entero mayor que cero.")
+        if re.fullmatch(r"\d+", cantidad) is None:
+            raise ValueError("La cantidad debe ser un número entero mayor o igual a cero.")
+        self.codigo = codigo
+        self.nombre = nombre
+        self.precio = int(precio)
+        self.cantidad = int(cantidad)
+
+    def valor_inventario(self):
+        """Valor de las unidades disponibles (precio por cantidad)."""
+        return self.precio * self.cantidad
+
+    def a_linea(self):
+        """Formato del registro en el archivo: codigo!nombre!precio!cantidad"""
+        s = ArchivoInventario.SEPARADOR
+        return f"{self.codigo}{s}{self.nombre}{s}{self.precio}{s}{self.cantidad}"
+
+    @staticmethod
+    def desde_linea(linea):
+        """Crea un producto a partir de una linea del archivo."""
+        partes = linea.rstrip("\n").split(ArchivoInventario.SEPARADOR)
+        if len(partes) != 4:
+            raise ValueError("Registro con formato incorrecto.")
+        return Producto(*partes)
+
+
+def _clave(texto):
+    """Clave para comparar textos (sin importar mayusculas ni espacios)."""
+    return " ".join(texto.split()).casefold()
+
+
+class ArchivoInventario:
+    """Administra el archivo de texto con el inventario de la tienda (un
+    producto por linea, con el formato  codigo!nombre!precio!cantidad).
+    Implementa las cuatro operaciones CRUD: crear, leer, actualizar y
+    eliminar productos."""
+    SEPARADOR = "!"
+
+    def __init__(self, ruta="inventario.txt"):
+        self.ruta = ruta
+
+    # --- lectura (Read) ---
+    def leer_todos(self):
+        """Devuelve la lista de productos. Si el archivo no existe, la lista
+        esta vacia. Las lineas vacias o dañadas se ignoran."""
+        if not os.path.exists(self.ruta):
+            return []
+        productos = []
+        with open(self.ruta, "r", encoding="utf-8") as archivo:
+            for linea in archivo:
+                if linea.strip() == "":
+                    continue
+                try:
+                    productos.append(Producto.desde_linea(linea))
+                except ValueError:
+                    continue
+        return productos
+
+    def obtener(self, codigo):
+        """Producto con ese codigo; None si no existe."""
+        for producto in self.leer_todos():
+            if producto.codigo == codigo.strip().upper():
+                return producto
+        return None
+
+    def buscar_por_nombre(self, texto):
+        """Productos cuyo nombre contiene el texto (sin distinguir mayusculas)."""
+        clave = _clave(texto)
+        return [p for p in self.leer_todos() if clave in _clave(p.nombre)]
+
+    def valor_total(self):
+        """Valor de todo el inventario."""
+        return sum(p.valor_inventario() for p in self.leer_todos())
+
+    # --- escritura ---
+    def _reescribir(self, productos):
+        """Escribe todos los productos en un archivo temporal y luego lo
+        reemplaza por el original (igual que la guia: temp.txt)."""
+        temporal = self.ruta + ".tmp"
+        with open(temporal, "w", encoding="utf-8") as archivo:
+            for producto in productos:
+                archivo.write(producto.a_linea() + "\n")
+        os.replace(temporal, self.ruta)
+
+    def crear(self, producto):
+        """Create: agrega un producto al final del archivo. Lanza
+        ProductoExistenteError si el codigo ya existe."""
+        existente = self.obtener(producto.codigo)
+        if existente is not None:
+            raise ProductoExistenteError(
+                f"El código {producto.codigo} ya está registrado para «{existente.nombre}».")
+        with open(self.ruta, "a", encoding="utf-8") as archivo:
+            archivo.write(producto.a_linea() + "\n")
+
+    def actualizar(self, producto):
+        """Update: reemplaza los datos del producto que tiene ese codigo."""
+        productos = self.leer_todos()
+        for i, existente in enumerate(productos):
+            if existente.codigo == producto.codigo:
+                productos[i] = producto
+                self._reescribir(productos)
+                return
+        raise ProductoNoEncontradoError(
+            f"No existe un producto con el código {producto.codigo}.")
+
+    def eliminar(self, codigo):
+        """Delete: elimina el producto con ese codigo."""
+        codigo = codigo.strip().upper()
+        productos = self.leer_todos()
+        restantes = [p for p in productos if p.codigo != codigo]
+        if len(restantes) == len(productos):
+            raise ProductoNoEncontradoError(f"No existe un producto con el código {codigo}.")
+        self._reescribir(restantes)
+
+
+# ----------------------------------------------------------------------
+#  Cuadros de dialogo (equivalen a JOptionPane)
+# ----------------------------------------------------------------------
+class Dialogos:
+    """Mensajes de informacion, advertencia y error, y confirmacion Si / No."""
+
+    ESTILOS = {
+        "informacion": ("#e8f1fb", "#0d47a1", "#64a0e6", "&#8505;"),
+        "advertencia": ("#fff8e1", "#8a6100", "#f0b429", "&#9888;"),
+        "error": ("#fdecea", "#b71c1c", "#f44336", "&#10006;"),
+        "pregunta": ("#f3e5f5", "#4a148c", "#ab47bc", "&#63;"),
+    }
+
+    def __init__(self):
+        self._al_confirmar = None
+        self.mensaje = widgets.HTML("")
+        self.si = widgets.Button(description="Sí", button_style="success",
+                                 layout=widgets.Layout(width="80px"))
+        self.no = widgets.Button(description="No", button_style="danger",
+                                 layout=widgets.Layout(width="80px"))
+        self.botones = widgets.HBox([self.si, self.no],
+                                    layout=widgets.Layout(display="none"))
+        self.si.on_click(self.action_performed)
+        self.no.on_click(self.action_performed)
+        self.contenedor = widgets.VBox([self.mensaje, self.botones])
+
+    def _pintar(self, texto, tipo):
+        fondo, color, borde, icono = Dialogos.ESTILOS[tipo]
+        self.mensaje.value = (
+            f"<div style='background:{fondo};color:{color};"
+            f"border:1px solid {borde};border-radius:4px;padding:8px;"
+            f"margin:6px 0'>{icono} {html.escape(texto)}</div>")
+
+    def mostrar_mensaje(self, texto, tipo="informacion"):
+        self._al_confirmar = None
+        self.botones.layout.display = "none"
+        self._pintar(texto, tipo)
+
+    def confirmar(self, texto, al_confirmar):
+        self._al_confirmar = al_confirmar
+        self._pintar(texto, "pregunta")
+        self.botones.layout.display = "flex"
+
+    def ocultar(self):
+        self._al_confirmar = None
+        self.mensaje.value = ""
+        self.botones.layout.display = "none"
+
+    def action_performed(self, evento):
+        accion = self._al_confirmar
+        if evento is self.si:
+            self.ocultar()
+            if accion is not None:
+                accion()
+        if evento is self.no:
+            self.ocultar()
+
+
+# ----------------------------------------------------------------------
+#  Interfaz grafica
+# ----------------------------------------------------------------------
+class VentanaPrincipal:
+    """Formulario de la tienda con los botones Crear, Leer, Actualizar y
+    Eliminar."""
+    SIN_SELECCION = "— Seleccione un producto —"
+
+    def __init__(self, ruta="inventario.txt"):
+        self.archivo = ArchivoInventario(ruta)
+        self.dialogos = Dialogos()
+        self._cargando = False
+
+        estilo = {"description_width": "90px"}
+        caja = widgets.Layout(width="400px")
+        self.codigo = widgets.Text(description="Código:", style=estilo, layout=caja,
+                                   placeholder="Ej. P001")
+        self.nombre = widgets.Text(description="Producto:", style=estilo, layout=caja)
+        self.precio = widgets.Text(description="Precio ($):", style=estilo, layout=caja,
+                                   placeholder="Pesos, sin puntos")
+        self.cantidad = widgets.Text(description="Cantidad:", style=estilo, layout=caja,
+                                     placeholder="Unidades disponibles")
+        self.selector = widgets.Dropdown(options=[VentanaPrincipal.SIN_SELECCION],
+                                         description="Inventario:", style=estilo,
+                                         layout=caja)
+        ancho = widgets.Layout(width="120px")
+        self.crear = widgets.Button(description="Crear", icon="plus",
+                                    button_style="success", layout=ancho)
+        self.leer = widgets.Button(description="Leer", icon="search",
+                                   button_style="info", layout=ancho)
+        self.actualizar = widgets.Button(description="Actualizar", icon="edit",
+                                         button_style="warning", layout=ancho)
+        self.eliminar = widgets.Button(description="Eliminar", icon="trash",
+                                       button_style="danger", layout=ancho)
+        self.limpiar = widgets.Button(description="Limpiar", icon="eraser",
+                                      layout=ancho)
+        for boton in (self.crear, self.leer, self.actualizar, self.eliminar,
+                      self.limpiar):
+            boton.on_click(self.action_performed)
+        self.selector.observe(self._selector_cambio, names="value")
+
+        self.tabla = widgets.HTML("")
+        self.contenedor = widgets.VBox(
+            [widgets.HTML("<h3 style='margin:0'>Tienda — Inventario de productos</h3>"
+                          f"<small>Archivo: <code>{html.escape(ruta)}</code></small>"),
+             self.codigo, self.nombre, self.precio, self.cantidad, self.selector,
+             widgets.HBox([self.crear, self.leer, self.actualizar,
+                           self.eliminar, self.limpiar]),
+             self.dialogos.contenedor, self.tabla],
+            layout=widgets.Layout(width="680px", border="1px solid #888",
+                                  padding="12px"))
+        self.mostrar_productos(self.archivo.leer_todos())
+
+    # --- presentacion ---
+    def mostrar_productos(self, productos, titulo="Productos en inventario"):
+        """Dibuja la tabla y actualiza la lista desplegable."""
+        celda = "border:1px solid #bbb;padding:4px 8px"
+        der = celda + ";text-align:right"
+        filas = "".join(
+            f"<tr><td style='{celda}'>{html.escape(p.codigo)}</td>"
+            f"<td style='{celda}'>{html.escape(p.nombre)}</td>"
+            f"<td style='{der}'>{pesos(p.precio)}</td>"
+            f"<td style='{der}'>{p.cantidad}</td>"
+            f"<td style='{der}'>{pesos(p.valor_inventario())}</td></tr>"
+            for p in productos)
+        if filas == "":
+            filas = (f"<tr><td colspan='5' style='{celda}'>"
+                     "<i>(no hay productos)</i></td></tr>")
+        total = sum(p.valor_inventario() for p in productos)
+        self.tabla.value = (
+            f"<p style='margin:8px 0 4px'><b>{html.escape(titulo)}</b> "
+            f"({len(productos)})</p>"
+            "<table style='border-collapse:collapse'>"
+            "<tr style='background:#e0e0e0'>"
+            f"<th style='{celda}'>CÓDIGO</th><th style='{celda}'>PRODUCTO</th>"
+            f"<th style='{celda}'>PRECIO</th><th style='{celda}'>CANTIDAD</th>"
+            f"<th style='{celda}'>VALOR</th></tr>{filas}</table>"
+            f"<p style='margin:6px 0'><b>Valor de lo mostrado:</b> {pesos(total)}</p>")
+        self._actualizar_selector()
+
+    def _actualizar_selector(self):
+        self._cargando = True
+        todos = self.archivo.leer_todos()
+        self.selector.options = ([VentanaPrincipal.SIN_SELECCION]
+                                 + [f"{p.codigo} - {p.nombre}" for p in todos])
+        self.selector.value = VentanaPrincipal.SIN_SELECCION
+        self._cargando = False
+
+    def _llenar_campos(self, producto):
+        self.codigo.value = producto.codigo
+        self.nombre.value = producto.nombre
+        self.precio.value = str(producto.precio)
+        self.cantidad.value = str(producto.cantidad)
+
+    def _selector_cambio(self, cambio):
+        """Al elegir un producto de la lista se llenan los campos."""
+        if self._cargando or self.selector.value == VentanaPrincipal.SIN_SELECCION:
+            return
+        producto = self.archivo.obtener(self.selector.value.split(" - ")[0])
+        if producto is not None:
+            self._llenar_campos(producto)
+
+    def limpiar_campos(self):
+        for campo in (self.codigo, self.nombre, self.precio, self.cantidad):
+            campo.value = ""
+
+    # --- operaciones CRUD ---
+    def _leer_producto_del_formulario(self):
+        return Producto(self.codigo.value, self.nombre.value, self.precio.value,
+                        self.cantidad.value)
+
+    def _crear(self):
+        producto = self._leer_producto_del_formulario()
+        self.archivo.crear(producto)
+        self.limpiar_campos()
+        self.mostrar_productos(self.archivo.leer_todos())
+        self.dialogos.mostrar_mensaje(f"Producto «{producto.nombre}» creado.")
+
+    def _leer(self):
+        if self.codigo.value.strip() != "":
+            producto = self.archivo.obtener(self.codigo.value)
+            if producto is None:
+                self.dialogos.mostrar_mensaje(
+                    f"No existe un producto con el código "
+                    f"{self.codigo.value.strip().upper()}.", "advertencia")
+                return
+            self._llenar_campos(producto)
+            self.mostrar_productos([producto], "Resultado de la búsqueda")
+            self.dialogos.mostrar_mensaje("Producto encontrado.")
+        elif self.nombre.value.strip() != "":
+            encontrados = self.archivo.buscar_por_nombre(self.nombre.value)
+            if len(encontrados) == 0:
+                self.dialogos.mostrar_mensaje(
+                    f"No se encontraron productos con «{self.nombre.value.strip()}».",
+                    "advertencia")
+                return
+            if len(encontrados) == 1:
+                self._llenar_campos(encontrados[0])
+            self.mostrar_productos(encontrados, "Resultado de la búsqueda")
+            self.dialogos.mostrar_mensaje(
+                f"Se encontraron {len(encontrados)} producto(s).")
+        else:
+            self.mostrar_productos(self.archivo.leer_todos())
+            self.dialogos.mostrar_mensaje("Se leyó el inventario completo.")
+
+    def _actualizar(self):
+        producto = self._leer_producto_del_formulario()
+        self.archivo.actualizar(producto)
+        self.limpiar_campos()
+        self.mostrar_productos(self.archivo.leer_todos())
+        self.dialogos.mostrar_mensaje(f"Producto «{producto.nombre}» actualizado.")
+
+    def _pedir_eliminar(self):
+        codigo = self.codigo.value.strip().upper()
+        if codigo == "":
+            raise ValueError("Escriba o seleccione el código del producto a eliminar.")
+        producto = self.archivo.obtener(codigo)
+        if producto is None:
+            raise ProductoNoEncontradoError(f"No existe un producto con el código {codigo}.")
+        self.dialogos.confirmar(
+            f"¿Desea eliminar «{producto.nombre}» ({producto.codigo}) del inventario?",
+            lambda: self._eliminar(producto))
+
+    def _eliminar(self, producto):
+        try:
+            self.archivo.eliminar(producto.codigo)
+        except (ProductoNoEncontradoError, OSError) as error:
+            self.dialogos.mostrar_mensaje(str(error), "error")
+            return
+        self.limpiar_campos()
+        self.mostrar_productos(self.archivo.leer_todos())
+        self.dialogos.mostrar_mensaje(f"Producto «{producto.nombre}» eliminado.")
+
+    def action_performed(self, evento):
+        self.dialogos.ocultar()
+        try:
+            if evento is self.crear:
+                self._crear()
+            if evento is self.leer:
+                self._leer()
+            if evento is self.actualizar:
+                self._actualizar()
+            if evento is self.eliminar:
+                self._pedir_eliminar()
+            if evento is self.limpiar:
+                self.limpiar_campos()
+                self.mostrar_productos(self.archivo.leer_todos())
+        except (ValueError, ProductoExistenteError,
+                ProductoNoEncontradoError) as error:
+            self.dialogos.mostrar_mensaje(str(error), "error")
+        except OSError:
+            self.dialogos.mostrar_mensaje(
+                "No se pudo leer o escribir el archivo del inventario.", "error")
+
+
+class Principal:
+    """Punto de ingreso al programa (equivale al metodo main)."""
+
+    @staticmethod
+    def main():
+        mi_ventana_principal = VentanaPrincipal("inventario.txt")
+        display(mi_ventana_principal.contenedor)
+        return mi_ventana_principal
+
+
+mi_ventana = Principal.main()
+
+
+# ----------------------------------------------------------------------
+#  Pruebas automaticas
+# ----------------------------------------------------------------------
+def _debe_fallar(excepcion, funcion, *args):
+    try:
+        funcion(*args)
+    except excepcion:
+        return
+    raise AssertionError(f"debió lanzar {excepcion.__name__}")
+
+
+def probar_modelo():
+    import tempfile
+    carpeta = tempfile.mkdtemp()
+    repo = ArchivoInventario(os.path.join(carpeta, "prueba.txt"))
+    assert repo.leer_todos() == []                       # archivo inexistente
+
+    for datos in [("", "Arroz", "4500", "10"), ("P 1", "Arroz", "4500", "10"),
+                  ("P1", "Arroz", "4500", "10"), ("P001", "", "4500", "10"),
+                  ("P001", "Ar!roz", "4500", "10"), ("P001", "Arroz", "abc", "10"),
+                  ("P001", "Arroz", "0", "10"), ("P001", "Arroz", "-5", "10"),
+                  ("P001", "Arroz", "4500", "-1"), ("P001", "Arroz", "4500", "1.5"),
+                  ("P001", "Arroz", "4500", "")]:
+        if datos[0] == "P1":                              # 2 caracteres: valido
+            Producto(*datos)
+            continue
+        _debe_fallar(ValueError, Producto, *datos)
+
+    p = Producto(" p001 ", "  Arroz   Diana 500g ", "4500", "10")
+    assert (p.codigo, p.nombre, p.precio, p.cantidad) == ("P001", "Arroz Diana 500g", 4500, 10)
+    assert p.valor_inventario() == 45000
+
+    # Create
+    repo.crear(Producto("P001", "Arroz Diana 500g", "4500", "10"))
+    repo.crear(Producto("P002", "Leche Alpina 1L", "4200", "24"))
+    assert [x.codigo for x in repo.leer_todos()] == ["P001", "P002"]
+    with open(repo.ruta, encoding="utf-8") as f:
+        assert f.read() == "P001!Arroz Diana 500g!4500!10\nP002!Leche Alpina 1L!4200!24\n"
+    _debe_fallar(ProductoExistenteError, repo.crear, Producto("p001", "Otro", "100", "1"))
+
+    # Read
+    assert repo.obtener("p002").nombre == "Leche Alpina 1L"
+    assert repo.obtener("ZZZ") is None
+    assert [x.codigo for x in repo.buscar_por_nombre("alpina")] == ["P002"]
+    assert repo.buscar_por_nombre("zzz") == []
+    assert repo.valor_total() == 45000 + 4200 * 24
+
+    # Update
+    repo.actualizar(Producto("P002", "Leche Alpina 1L", "4500", "20"))
+    assert repo.obtener("P002").precio == 4500 and repo.obtener("P002").cantidad == 20
+    assert repo.obtener("P001").precio == 4500
+    _debe_fallar(ProductoNoEncontradoError, repo.actualizar,
+                 Producto("P999", "Nada", "100", "1"))
+
+    # Delete
+    repo.eliminar("p001")
+    assert [x.codigo for x in repo.leer_todos()] == ["P002"]
+    _debe_fallar(ProductoNoEncontradoError, repo.eliminar, "P001")
+    assert not os.path.exists(repo.ruta + ".tmp")        # no quedan temporales
+
+    # lineas vacias o dañadas se ignoran
+    with open(repo.ruta, "a", encoding="utf-8") as f:
+        f.write("\nlinea sin separador\nP003!Sal!abc!4\n")
+    assert [x.codigo for x in repo.leer_todos()] == ["P002"]
+    print("OK  Modelo: crear, leer, actualizar, eliminar y validaciones")
+
+
+def probar_interfaz():
+    import tempfile
+    ruta = os.path.join(tempfile.mkdtemp(), "ui.txt")
+    v = VentanaPrincipal(ruta)
+    assert "no hay productos" in v.tabla.value
+
+    def llenar(codigo="", nombre="", precio="", cantidad=""):
+        v.codigo.value, v.nombre.value = codigo, nombre
+        v.precio.value, v.cantidad.value = precio, cantidad
+
+    # Create
+    llenar("P001", "Arroz Diana 500g", "4500", "10")
+    v.crear.click()
+    assert "creado" in v.dialogos.mensaje.value and v.codigo.value == ""
+    assert "Arroz Diana 500g" in v.tabla.value and "$45,000" in v.tabla.value
+    llenar("P002", "Leche Alpina 1L", "4200", "24")
+    v.crear.click()
+    llenar("p001", "Otro producto", "100", "1")
+    v.crear.click()
+    assert "ya está registrado" in v.dialogos.mensaje.value
+    llenar("", "Sin código", "100", "1")
+    v.crear.click()
+    assert "código es obligatorio" in v.dialogos.mensaje.value
+    llenar("P003", "Sal", "abc", "1")
+    v.crear.click()
+    assert "precio" in v.dialogos.mensaje.value
+    llenar("P003", "Sal", "1000", "-3")
+    v.crear.click()
+    assert "cantidad" in v.dialogos.mensaje.value
+    assert len(v.archivo.leer_todos()) == 2
+
+    # Read
+    v.limpiar.click()
+    v.leer.click()
+    assert "(2)" in v.tabla.value and "inventario completo" in v.dialogos.mensaje.value
+    assert "$145,800" in v.tabla.value                     # 45.000 + 100.800
+    llenar(codigo="p002")
+    v.leer.click()
+    assert v.nombre.value == "Leche Alpina 1L" and v.precio.value == "4200"
+    assert v.cantidad.value == "24" and "(1)" in v.tabla.value
+    llenar(codigo="ZZZ")
+    v.leer.click()
+    assert "No existe" in v.dialogos.mensaje.value
+    llenar(nombre="arroz")
+    v.leer.click()
+    assert v.codigo.value == "P001" and "(1)" in v.tabla.value
+    llenar(nombre="zzz")
+    v.leer.click()
+    assert "No se encontraron" in v.dialogos.mensaje.value
+    v.limpiar.click()
+    assert v.codigo.value == "" and "(2)" in v.tabla.value
+
+    # selector
+    v.selector.value = "P001 - Arroz Diana 500g"
+    assert v.codigo.value == "P001" and v.precio.value == "4500"
+
+    # Update
+    v.precio.value, v.cantidad.value = "4800", "7"
+    v.actualizar.click()
+    assert "actualizado" in v.dialogos.mensaje.value
+    assert v.archivo.obtener("P001").precio == 4800 and v.archivo.obtener("P001").cantidad == 7
+    llenar("P999", "Fantasma", "100", "1")
+    v.actualizar.click()
+    assert "No existe" in v.dialogos.mensaje.value
+    llenar("P001", "Arroz Diana 500g", "cinco mil", "7")
+    v.actualizar.click()
+    assert "precio" in v.dialogos.mensaje.value
+    assert v.archivo.obtener("P001").precio == 4800
+
+    # Delete (con confirmacion)
+    llenar(codigo="P001")
+    v.eliminar.click()
+    assert v.dialogos.botones.layout.display == "flex"
+    v.dialogos.no.click()
+    assert len(v.archivo.leer_todos()) == 2
+    v.eliminar.click()
+    v.dialogos.si.click()
+    assert "eliminado" in v.dialogos.mensaje.value
+    assert [p.codigo for p in v.archivo.leer_todos()] == ["P002"]
+    llenar(codigo="P001")
+    v.eliminar.click()
+    assert "No existe" in v.dialogos.mensaje.value
+    llenar()
+    v.eliminar.click()
+    assert "código del producto" in v.dialogos.mensaje.value
+    print("OK  Interfaz: crear, leer, actualizar, eliminar, selector y confirmación")
+
+
+probar_modelo()
+probar_interfaz()
+print("\nTODAS LAS PRUEBAS PASARON")
